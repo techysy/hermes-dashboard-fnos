@@ -1,6 +1,20 @@
 # Changelog — Hermes Agent (fnOS)
 # Changelog
 
+## [1.3.0] - 2026-12-11
+
+### 修复（登录后无法启动后台 Hermes）
+- **代理改写 `Origin` 头**：目标侧（Hermes）校验 cookie 写操作的来源必须等于它自身的 origin。浏览器发的是本代理的 origin（如 `http://192.168.31.101:9120`），而代理已把 `Host` 改写成目标地址，目标侧据此算出的自身 origin 与浏览器来源不等 → 所有 cookie 写操作被拒（403 `Cookie-authenticated writes must come from the Webapp's own origin`），表现为登录后弹「Hermes 无法启动 / 后台 Hermes 没有启动」。现转发时把 `Origin` 同步改写为目标自身的 origin
+  - 定位方式：抓取真实失败请求头（浏览器 POST **不带** `Sec-Fetch-Site`，只带 `Origin`），目标侧因此走「Origin 与自身 origin 比对」分支
+  - 影响面：仅写操作（`/api/webapp/socket-ticket`、`/api/gateway-connections/last-used`），读操作不受影响
+  - 安全性：`Origin` 为 `null` 等非 http(s) 值时保留原样不改写
+
+### 修复（fnOS webui 内桌面入口打不开）
+- **桌面入口改走 fnOS 统一网关 microApp 模式**：`app/ui/config` 改为 `microApp: true` + `gatewaySocket: app.sock` + `gatewayPrefix: /app/HermesAgent`（对齐 fygo-browser 网关模式），`manifest` 新增 `micro_app = true`
+  - 原先用 `iframe` + `port: 9120` 由浏览器直连本机端口，fnOS webui 内嵌时打不开
+  - `cmd/proxy.py`：**双听** — TCP `:9120`（独立 URL 直连，保留兼容）与 Unix socket `app.sock`（网关 `/app/HermesAgent`）
+  - `cmd/main`：启动前清理残留 `app.sock`、`stop` 时移除
+
 ## [1.2.6] - 2026-10-09
 - **修复**: 应用中心"重启应用"后服务消失（101:9120 拒绝连接）— `cmd/main` 末尾恒 `exit 0` 掩盖了 `status` 的真实退出码，fnOS 以脚本退出码判定应用运行状态，误判"未运行"后回收刚拉起的 proxy；改为透传 case 分支退出码（running→0 / 其他→1）
 - **排查记录**: 同根因在伴生应用 dsh-dashboard 同样复现（stop→start 全周期 A/B 验证：带 exit 0 必死、去掉后进程存活），dsh-dashboard 侧另行修复

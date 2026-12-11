@@ -4,9 +4,12 @@
             "title": "Hermes Agent",
             "icon": "images/icon_{0}.png",
             "type": "iframe",
+            "microApp": true,
+            "port": "",
             "protocol": "http",
-            "port": "9120",
-            "url": "/",
+            "gatewaySocket": "app.sock",
+            "gatewayPrefix": "/app/HermesAgent",
+            "url": "/app/HermesAgent/",
             "allUsers": true
         }
     }

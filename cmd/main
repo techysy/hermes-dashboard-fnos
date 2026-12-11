@@ -39,6 +39,8 @@ PROXY_PY="${CMD_DIR}/proxy.py"
 LISTEN_PORT="${TRIM_SERVICE_PORT:-9120}"
 PROXY_LOG="${DATA_DIR}/proxy.log"
 PROXY_PID="${DATA_DIR}/proxy.pid"
+# fnOS 统一网关 Unix socket (gatewaySocket 声明 app.sock, 放 target 目录)
+SOCK_PATH="${TRIM_APPDEST_SOCK:-/var/apps/${APP_NAME}/target/app.sock}"
 
 # 目标配置 (默认 127.0.0.1:9119, 经设置页改)
 CONF="${DATA_DIR}/dashboard.conf"
@@ -105,6 +107,7 @@ proxy_healthy() {
 
 launch_proxy() {
     HERMES_LISTEN_PORT="${LISTEN_PORT}" HERMES_CONF_DIR="${DATA_DIR}" \
+        HERMES_SOCK_PATH="${SOCK_PATH}" \
         nohup "${PYTHON_BIN}" "${PROXY_PY}" >> "${PROXY_LOG}" 2>&1 &
     echo $! > "${PROXY_PID}"
 }
@@ -119,6 +122,8 @@ kill_proxy() {
     fi
     # 清理 pid 文件丢失但仍在占用端口的残留 proxy (README 踩坑: Address already in use)
     pkill -f "${PROXY_PY}" 2>/dev/null || true
+    # 清理网关 Unix socket
+    [ -n "${SOCK_PATH}" ] && rm -f "${SOCK_PATH}" 2>/dev/null || true
 }
 
 start() {
@@ -157,6 +162,10 @@ start() {
     # 端口被残留进程占用时 kill_proxy 的 pkill 会清掉, 下一轮即可绑定)
     # proxy.py 内部对端口绑定自带退避重试, 这里轮询等待而不是固定 sleep,
     # 避免误杀"正在退避重试绑定"的健康进程
+    # 清理残留 Unix socket (网关 app.sock), 避免 bind 失败
+    if [ -n "${SOCK_PATH}" ] && [ -e "${SOCK_PATH}" ]; then
+        rm -f "${SOCK_PATH}" 2>/dev/null || true
+    fi
     local attempt=1 max_attempt=3 waited
     while [ "${attempt}" -le "${max_attempt}" ]; do
         launch_proxy

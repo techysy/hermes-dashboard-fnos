@@ -134,8 +134,71 @@ def _relay(sock_a, sock_b):
             pass
 
 
-def _handle(conn):
-    """处理单个客户端连接 (HTTP 或 WebSocket)."""
+def _strip_url_prefix(head, prefix):
+    """从请求行里剥掉网关路径前缀 (只动路径, 不动 headers).
+
+    "GET /app/HermesAgent/api/profiles HTTP/1.1" + prefix "/app/HermesAgent"
+    → "GET /api/profiles HTTP/1.1"。前缀不匹配时原样返回。
+    """
+    if not prefix:
+        return head
+    head_no_end = head[:-4]
+    first, sep, rest = head_no_end.partition(b"\r\n")
+    parts = first.split(b" ", 2)
+    if len(parts) < 2:
+        return head
+    method, path, version = parts[0], parts[1], parts[2]
+    if not path.startswith(prefix.encode()):
+        return head
+    stripped = path[len(prefix):]
+    if stripped and not stripped.startswith(b"/"):
+        # 前缀只是路径的一部分 (如 /app/HermesAgentFoo) → 不剥
+        return head
+    if not stripped:
+        stripped = b"/"
+    new_first = b" ".join([method, stripped, version])
+    return new_first + sep + rest + b"\r\n\r\n"
+
+
+def _apply_url_prefix(head, prefix):
+    """剥掉请求路径上的网关前缀.
+
+    目标侧 (Hermes) 的路由全部按无前缀路径注册 (/api/..., /login, /assets/...),
+    且它没有剥前缀的中间件 —— 所以这里统一把前缀去掉, 目标侧就工作在自己的
+    根路径上。配合 X-Forwarded-Prefix 头, 目标侧注入的 __HERMES_BASE_PATH__
+    会带上挂载前缀, 前端拼出的资源与 API 路径也就带上了前缀。
+    """
+    if not prefix:
+        return head
+    return _strip_url_prefix(head, prefix)
+
+
+def _relax_frame_ancestors(rhead):
+    """把响应头里 CSP 的 frame-ancestors 'none' 改成 'self'.
+
+    目标侧 (Hermes) 给 Webapp 页面写死了 frame-ancestors 'none', 表示不允许被
+    任何页面嵌套 —— 而 fnOS 桌面窗口正是用 iframe 打开应用, 结果窗口空白。
+    改成 'self' 后只允许同源嵌套 (浏览器把 fnOS 桌面与本应用视为同源)。
+    """
+    if b"frame-ancestors" not in rhead:
+        return rhead
+    try:
+        text = rhead.decode("latin-1")
+    except Exception:
+        return rhead
+    if "frame-ancestors 'none'" not in text:
+        return rhead
+    text = text.replace("frame-ancestors 'none'", "frame-ancestors 'self'")
+    return text.encode("latin-1")
+
+
+def _handle(conn, url_prefix=""):
+    """处理单个客户端连接 (HTTP 或 WebSocket).
+
+    url_prefix: fnOS 统一网关把应用挂在 /app/<App>/ 下, 请求路径带该前缀。
+    目标侧 (Hermes) 的路由全按无前缀路径注册, 且没有剥前缀的中间件 ——
+    所以转发时统一把前缀去掉, 目标侧就工作在自己的根路径上。
+    """
     backend = _load_target()
     backend_sock = None
     try:
@@ -147,6 +210,10 @@ def _handle(conn):
         head_end = req_head.index(b"\r\n\r\n") + 4
         head = req_head[:head_end]
         body_buf = req_head[head_end:]  # 请求头后可能已带了部分 body
+
+        # 1.5 按目标侧路由分层处理网关前缀 (API 剥前缀, 页面/资源保留)
+        if url_prefix:
+            head = _apply_url_prefix(head, url_prefix)
 
         # 2. 解析 Content-Length, 读满 body
         content_length = 0
@@ -165,20 +232,38 @@ def _handle(conn):
         # 3. 连接后端
         backend_sock = socket.create_connection(backend, timeout=30)
         # 重写 Host 头为目标 (规避目标侧域名校验)
+        # 同时重写 Origin: 目标侧 (Hermes) 会校验写操作的来源必须等于它自身的 origin。
+        # 浏览器发的是本代理的 origin (如 http://192.168.31.101:9120), 而目标侧按
+        # 重写后的 Host 算出自己的 origin, 两者不等 → 目标侧拒绝所有 cookie 写操作
+        # (403 "Cookie-authenticated writes must come from the Webapp's own origin")。
+        # 代理在这里把 Origin 改写成目标自身的 origin, 让目标侧认下这次写操作。
         # head 已含结尾 \r\n\r\n, 去掉后再按行处理, 避免重复空行导致 400
         head_no_end = head[:-4]  # 去掉结尾的 \r\n\r\n
         lines = head_no_end.split(b"\r\n")
         out_lines = []
         host_written = False
+        backend_origin = f"http://{backend[0]}:{backend[1]}"
         for line in lines:
             if line.lower().startswith(b"host:"):
                 out_lines.append(f"Host: {backend[0]}:{backend[1]}".encode())
                 host_written = True
+            elif line.lower().startswith(b"origin:"):
+                # 只改写 http/https 的具体来源, "null" 等一律保留原样
+                value = line.split(b":", 1)[1].strip().lower()
+                if value.startswith(b"http://") or value.startswith(b"https://"):
+                    out_lines.append(f"Origin: {backend_origin}".encode())
+                else:
+                    out_lines.append(line)
             elif line.lower().startswith(b"connection:"):
                 # 保留 (WS 升级需要)
                 out_lines.append(line)
             else:
                 out_lines.append(line)
+        if url_prefix:
+            # 路径已剥掉前缀, 但要告诉目标侧挂载点在哪: 它据此给页面注入
+            # __HERMES_BASE_PATH__, 前端拼出的资源/API 路径就带上挂载前缀,
+            # 浏览器请求 /app/<App>/assets/... 才会落到本应用而不是 fnOS 自己的 /assets/
+            out_lines.append(f"X-Forwarded-Prefix: {url_prefix}".encode())
         if not host_written:
             out_lines.append(f"Host: {backend[0]}:{backend[1]}".encode())
         # 重新拼请求 (头 + 单个 \r\n\r\n + body)
@@ -192,6 +277,10 @@ def _handle(conn):
         r_end = resp_head.index(b"\r\n\r\n") + 4
         rhead = resp_head[:r_end]
         resp_body_buf = resp_head[r_end:]
+
+        # 4.5 改写 CSP 的 frame-ancestors: 目标侧硬编码 'none', 会让页面拒绝被
+        # iframe 嵌套 (fnOS 桌面窗口就是 iframe) → 窗口一片空白。改为允许同源嵌套。
+        rhead = _relax_frame_ancestors(rhead)
 
         # 5. 判断是否 WebSocket 升级
         status_line = rhead.split(b"\r\n", 1)[0]
@@ -297,17 +386,98 @@ def _bind_listen():
     raise SystemExit(1)
 
 
+def _resolve_sock_path():
+    """定位 fnOS 统一网关 app.sock 路径.
+
+    优先级:
+      1. HERMES_SOCK_PATH env (显式指定)
+      2. /var/apps/<App>/target/app.sock (fnOS 网关约定, target 软链指向 @appcenter)
+      3. <CONF_DIR>/app.sock (数据目录兜底)
+    返回 None 表示不启用 Unix socket 监听.
+    """
+    env_sock = os.environ.get("HERMES_SOCK_PATH", "").strip()
+    if env_sock:
+        return env_sock
+    app_name = os.environ.get("TRIM_APPNAME", "")
+    if app_name:
+        cand = f"/var/apps/{app_name}/target/app.sock"
+        if os.path.isdir(os.path.dirname(cand)):
+            return cand
+    return os.path.join(CONF_DIR, "app.sock")
+
+
+def _accept_loop(server, url_prefix=""):
+    """持续 accept 并交给 _handle (每连接一线程).
+
+    url_prefix: 仅 Unix socket (网关) 入口需要带上挂载前缀; TCP 入口直连, 不带。
+    """
+    while True:
+        try:
+            conn, _ = server.accept()
+        except OSError:
+            break
+        threading.Thread(target=_handle, args=(conn, url_prefix), daemon=True).start()
+
+
+def _resolve_url_prefix():
+    """网关挂载路径前缀 (如 /app/HermesAgent), 用于剥掉后再转发给目标.
+
+    从 HERMES_URL_PREFIX env 取; 未设置时按应用名推算 /app/<App>。
+    """
+    env_prefix = os.environ.get("HERMES_URL_PREFIX", "").strip()
+    if env_prefix:
+        return env_prefix.rstrip("/")
+    app_name = os.environ.get("TRIM_APPNAME", "")
+    if app_name:
+        return f"/app/{app_name}"
+    return ""
+
+
 def main():
-    server = _bind_listen()
+    servers = []
+
+    # 1) TCP 监听 (旧入口: 独立 URL 直连 :9120, 保持兼容)
+    tcp = _bind_listen()
+    servers.append((tcp, f"0.0.0.0:{LISTEN_PORT}", ""))
+
+    # 2) Unix socket 监听 (fnOS 统一网关 /app/HermesAgent -> app.sock)
+    sock_path = _resolve_sock_path()
+    url_prefix = _resolve_url_prefix()
+    unix_ok = False
+    if sock_path:
+        try:
+            if os.path.exists(sock_path):
+                os.unlink(sock_path)
+            us = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            us.bind(sock_path)
+            us.listen(128)
+            # 网关 (root/nginx) 需可连: 0660 + 组
+            try:
+                os.chmod(sock_path, 0o660)
+            except OSError:
+                pass
+            # 网关挂载在 /app/<App>/ 下, 转发给目标前剥掉该前缀
+            servers.append((us, sock_path, url_prefix))
+            unix_ok = True
+        except OSError as e:
+            print(f"[proxy] WARN: cannot bind unix socket {sock_path}: {e}", flush=True)
+
     ip, port = _load_target()
     print(
-        f"hermes agent proxy: 0.0.0.0:{LISTEN_PORT} -> {ip}:{port} "
-        f"(conf={_CONF_FILE}) (native socket)",
+        f"hermes agent proxy: 0.0.0.0:{LISTEN_PORT}"
+        + (f" + unix:{sock_path} (prefix {url_prefix})" if unix_ok else " (unix socket disabled)")
+        + f" -> {ip}:{port} (conf={_CONF_FILE}) (native socket)",
         flush=True,
     )
-    while True:
-        conn, _ = server.accept()
-        threading.Thread(target=_handle, args=(conn,), daemon=True).start()
+
+    # 每个监听各起一个 accept 线程
+    threads = []
+    for srv, label, prefix in servers:
+        t = threading.Thread(target=_accept_loop, args=(srv, prefix), daemon=True)
+        t.start()
+        threads.append(t)
+    for t in threads:
+        t.join()
 
 
 if __name__ == "__main__":

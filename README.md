@@ -17,13 +17,45 @@ Agent Web 控制台的**快捷入口空壳应用**，可在安装向导 / 设置
 - **内置代理转发**：桌面图标通过本机 `:9120` 由内置代理转发到配置的目标（支持 HTTP / WebSocket）
   - **原生 socket 实现**，WebSocket 升级后干净双向透传，不丢帧、不 1006 断连
   - 适合聊天页 / 实时终端等依赖 WebSocket 的 Agent 控制台
-- 桌面 iframe 打开配置目标的 Web 控制台
+- **桌面入口走 fnOS 统一网关**（v1.3.0 起）：`app.sock` + `/app/HermesAgent`，由 fnOS 网关转发到内置代理，浏览器不再直连 `:9120`
+  - 独立 URL 直连（`http://<NAS-IP>:9120/`）依然保留可用
 
 > 🔧 **WebSocket 透传技术说明**：见 [`docs/websocket-proxy.md`](docs/websocket-proxy.md)
 > 🛠️ **白屏健壮化修复（v1.2.4）**：见 [`docs/whitescreen-hardening-v1.2.4.md`](docs/whitescreen-hardening-v1.2.4.md)
 > ⚠️ **自启失败排障（v1.2.4）**：见下方「踩坑记录」
 > 📋 **更新日志**：见 [CHANGELOG.md](CHANGELOG.md)
 > 🧪 **测试报告**：见 [docs/test-report.md](docs/test-report.md)
+
+## ⚠️ 踩坑记录
+
+### 登录后启动后台 Hermes 报 403（Cookie 写操作被拒）— v1.3.0 已根治
+
+> **v1.3.0 起自动修复**：内置代理转发时把 `Origin` 头改写成目标自身的 origin。目标侧（Hermes）要求 cookie 写操作必须来自它自身的 origin，而浏览器发的是本代理的 origin，两者不等 → 所有写操作被拒（403 `Cookie-authenticated writes must come from the Webapp's own origin`），表现为登录后弹「Hermes 无法启动 / 后台 Hermes 没有启动」。
+
+**排查**：
+
+```bash
+# 复现：带 Origin 但不带 Sec-Fetch-Site 的写请求会被拒
+curl -X POST http://<NAS-IP>:9120/api/webapp/socket-ticket?socket=gateway \
+  -H 'Origin: http://<NAS-IP>:9120' -H 'Cookie: <会话 cookie>'
+# → 403 {"detail":"Cookie-authenticated writes must come from the Webapp's own origin..."}
+```
+
+**根因**：代理把 `Host` 改写成目标地址（规避目标侧域名校验），目标侧据此算出自己的 origin；浏览器发的 `Origin` 却是代理地址，两者不等。目标侧在没有 `Sec-Fetch-Site` 头时（Chrome 对部分请求不发该头）只能退回比较 `Origin`，于是拒绝写操作。
+
+### fnOS webui 内桌面入口一片空白 — v1.3.0 已根治
+
+> **v1.3.0 起自动修复**：桌面入口改走 fnOS 统一网关（`microApp` + `app.sock` + `/app/HermesAgent`），代理转发时剥掉挂载前缀并带上 `X-Forwarded-Prefix`，同时把响应 CSP 里的 `frame-ancestors 'none'` 改为 `'self'`。
+
+**症状**：fnOS 桌面点开 Hermes Agent 窗口空白或报「连接被拒」。
+
+**根因（三个叠加）**：
+
+1. 旧版用 `iframe` + `port: 9120`，浏览器从 fnOS webui 直连本机端口，HTTPS 页面内嵌 HTTP 内容被拦
+2. 走网关后目标侧不认识 `/app/HermesAgent/` 前缀，API 请求落到 SPA 兜底返回 HTML
+3. 目标侧给页面的 CSP 写死 `frame-ancestors 'none'`，页面拒绝被 iframe 嵌套 → 窗口空白
+
+### 自启失败：Address already in use（端口占用）— v1.2.5 已根治
 
 ## ⚠️ 踩坑记录
 
@@ -72,7 +104,7 @@ sudo pkill -f "HermesAgent/cmd/proxy.py"
 |----|------|------|
 | 目标 IP | `127.0.0.1` | Agent 仪表盘地址（本机或其它机器） |
 | 目标端口 | `9119` | Agent 仪表盘端口 |
-| 本机入口 | `9120` | 桌面图标打开的本机端口（内置代理监听） |
+| 本机入口 | `9120` | 独立 URL 直连端口（内置代理监听）；桌面图标 v1.3.0 起走 fnOS 网关 `/app/HermesAgent` |
 
 > 配置保存到数据区 `dashboard.conf`。修改后重启应用生效。
 
